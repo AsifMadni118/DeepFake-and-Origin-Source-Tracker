@@ -1,10 +1,42 @@
-venv
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Node and build
+node_modules
+dist
+dist-ssr
+*.local
+
+# Python virtual environment
+venv/
+__pycache__/
+*.pyc
+
+# Editor and IDE files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Visual Studio
 .vs
-.vscode
-models/*
-!models/Readme.txt
+
+# Uploaded media (keep Readme files)
 uploaded_images/*
 !uploaded_images/Readme.txt
 uploaded_videos/*
 !uploaded_videos/Readme.txt
 
+# Model files (keep Readme)
+!models/Readme.txt

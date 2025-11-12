@@ -7,8 +7,10 @@ from torch.utils.data.dataset import Dataset
 import os
 import numpy as np
 import cv2
-import matplotlib.pyplot as plt
 import face_recognition
+
+# Use non-interactive backend
+import matplotlib.pyplot as plt
 from torch.autograd import Variable
 import time
 import sys
@@ -22,6 +24,9 @@ from PIL import Image as pImage
 import time
 from django.conf import settings
 from .forms import VideoUploadForm
+from django.http import JsonResponse
+from django.views.decorators.csrf import csrf_exempt
+
 
 index_template_name = 'index.html'
 predict_template_name = 'predict.html'
@@ -256,6 +261,7 @@ def index(request):
         else:
             return render(request, index_template_name, {"form": video_upload_form})
 
+
 def predict_page(request):
     if request.method == "GET":
         # Redirect to 'home' if 'file_name' is not in session
@@ -343,7 +349,7 @@ def predict_page(request):
 
         # No face detected
         if faces_found == 0:
-            return render(request, 'predict_template_name.html', {"no_faces": True})
+            return render(request, 'predict_template_name', {"no_faces": True})
 
         # Perform prediction
         try:
@@ -376,9 +382,11 @@ def predict_page(request):
             }
 
             if settings.DEBUG:
-                return render(request, predict_template_name, context)
+                # return render(request, predict_template_name, context)
+                return render(request, "predict2.html", context)
             else:
-                return render(request, predict_template_name, context)
+                # return render(request, predict_template_name, context)
+                return render(request, "predict2.html", context)
 
         except Exception as e:
             print(f"Exception occurred during prediction: {e}")
@@ -390,3 +398,191 @@ def handler404(request,exception):
     return render(request, '404.html', status=404)
 def cuda_full(request):
     return render(request, 'cuda_full.html')
+
+import json
+from django.http import JsonResponse
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_POST
+import tempfile
+import os
+import shutil
+import time
+import cv2
+from PIL import Image as pImage
+import face_recognition
+import torch
+from torchvision import transforms
+import torch.nn as nn
+
+@csrf_exempt
+@require_POST
+def predict_api(request):
+    try:
+        print("HI My api called ")
+
+        if 'upload_video_file' not in request.FILES:
+            print("No video uploaded")
+            return JsonResponse({"error": "No video file provided"}, status=400)
+
+        video_file = request.FILES['upload_video_file']
+        sequence_length = int(request.POST.get('sequence_length', 10))
+
+        print(f"Video file: {video_file.name}, Sequence length: {sequence_length}")
+
+        # Save the video to the MEDIA_ROOT directory (where Django expects it)
+        video_file_name = f'uploaded_file_{int(time.time())}.{video_file.name.split(".")[-1]}'
+        video_file_path = os.path.join(settings.MEDIA_ROOT, video_file_name)
+        
+        # Create directory if it doesn't exist
+        os.makedirs(os.path.dirname(video_file_path), exist_ok=True)
+        
+        with open(video_file_path, 'wb') as vFile:
+            for chunk in video_file.chunks():
+                vFile.write(chunk)
+        print(f"Saved video to {video_file_path}")
+
+        # Process the video
+        result = process_video_prediction(video_file_path,10)
+        print("Result from process_video_prediction:", result)
+
+        # Return the filename for the frontend to access
+        result['original_video'] = video_file_name
+
+        print("Returning result")
+        return JsonResponse(result)
+
+    except Exception as e:
+        print(f"Exception in predict_api: {e}")
+        # Clean up on error
+        if 'video_file_path' in locals():
+            try:
+                os.remove(video_file_path)
+            except:
+                pass
+        return JsonResponse({"error": str(e)}, status=500)
+
+    
+def process_video_prediction(video_file_path, sequence_length):
+    try:
+        path_to_videos = [video_file_path]
+        video_file_name = os.path.basename(video_file_path)
+        video_file_name_only = os.path.splitext(video_file_name)[0]
+
+        # Load validation dataset and model (keep this part the same)
+        video_dataset = validation_dataset(path_to_videos, sequence_length=sequence_length, transform=train_transforms)
+        
+        if torch.cuda.is_available():
+            model = Model(2).cuda()
+        else:
+            model = Model(2).cpu()
+            
+        model_name = get_accurate_model(sequence_length)
+        if not model_name:
+            raise Exception("No suitable model found for the specified sequence length")
+            
+        path_to_model = os.path.join(settings.PROJECT_DIR, 'models', model_name)
+        model.load_state_dict(torch.load(path_to_model, map_location=torch.device('cpu')))
+        model.eval()
+        
+        start_time = time.time()
+        
+        # Create uploaded_images directory if it doesn't exist - USE PROJECT_DIR
+        uploaded_images_dir = os.path.join(settings.PROJECT_DIR, 'uploaded_images')
+        os.makedirs(uploaded_images_dir, exist_ok=True)
+        
+        print("<=== | Started Videos Splitting | ===>")
+        preprocessed_images = []
+        faces_cropped_images = []
+        
+        # Extract frames from video
+        cap = cv2.VideoCapture(video_file_path)
+        frames = []
+        while cap.isOpened():
+            ret, frame = cap.read()
+            if not ret:
+                break
+            frames.append(frame)
+        cap.release()
+
+        print(f"Number of frames: {len(frames)}")
+        
+        # Process each frame
+        padding = 40
+        faces_found = 0
+        
+        for i in range(min(sequence_length, len(frames))):
+            frame = frames[i]
+            
+            # Convert BGR to RGB
+            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            
+            # Save preprocessed image - Use the correct path
+            image_name = f"{video_file_name_only}_preprocessed_{i+1}.png"
+            image_path = os.path.join(uploaded_images_dir, image_name)
+            img_rgb = pImage.fromarray(rgb_frame, 'RGB')
+            img_rgb.save(image_path)
+            preprocessed_images.append(image_name)
+            
+            # Face detection and cropping
+            face_locations = face_recognition.face_locations(rgb_frame)
+            if len(face_locations) == 0:
+                continue
+            
+            top, right, bottom, left = face_locations[0]
+            # Adjust coordinates to avoid going out of frame bounds
+            top = max(0, top - padding)
+            bottom = min(frame.shape[0], bottom + padding)
+            left = max(0, left - padding)
+            right = min(frame.shape[1], right + padding)
+            
+            frame_face = frame[top:bottom, left:right]
+            
+            if frame_face.size == 0:
+                continue
+                
+            # Convert cropped face image to RGB and save
+            rgb_face = cv2.cvtColor(frame_face, cv2.COLOR_BGR2RGB)
+            img_face_rgb = pImage.fromarray(rgb_face, 'RGB')
+            face_image_name = f"{video_file_name_only}_cropped_faces_{i+1}.png"
+            face_image_path = os.path.join(uploaded_images_dir, face_image_name)
+            img_face_rgb.save(face_image_path)
+            faces_found += 1
+            faces_cropped_images.append(face_image_name)
+
+        print("<=== | Videos Splitting and Face Cropping Done | ===>")
+        print("--- %s seconds ---" % (time.time() - start_time))
+
+        # No face detected
+        if faces_found == 0:
+            return {"error": "No faces detected in the video."}
+
+        # Perform prediction
+        output = ""
+        confidence = 0.0
+
+        for i in range(len(path_to_videos)):
+            print("<=== | Started Prediction | ===>")
+            prediction = predict(model, video_dataset[i], './', video_file_name_only)
+            confidence = round(prediction[1], 1)
+            output = "REAL" if prediction[0] == 1 else "FAKE"
+            print("Prediction:", prediction[0], "==", output, "Confidence:", confidence)
+            print("<=== | Prediction Done | ===>")
+            print("--- %s seconds ---" % (time.time() - start_time))
+
+        # Return results - IMPORTANT: Return only filenames, not full paths
+        return {
+            'preprocessed_images': preprocessed_images,
+            'faces_cropped_images': faces_cropped_images,
+            'original_video': video_file_name,  # Just the filename
+            'output': output,
+            'confidence': confidence,
+            'processing_time': round(time.time() - start_time, 2),
+            'frames_processed': min(sequence_length, len(frames)),
+            'faces_detected': faces_found
+        }
+
+    except Exception as e:
+        print(f"Exception in process_video_prediction: {e}")
+        return {"error": f"Error during processing: {str(e)}"}
+    
+
